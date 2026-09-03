@@ -297,10 +297,11 @@ async def _bootstrap_market_and_schedulers(
     pull_scheduler.refresh(store.data_dir)
     app.state.pull_scheduler = pull_scheduler
 
-    # 财务数据 (需 Expert 套餐): 仅初始化调度器供手动同步
+    # 财务数据: 自动调度 (每周 metrics + 每天盘后东财自选股补数), 手动同步走
+    # /api/financials/sync/*。
     from app.services.financial_sync import financial_scheduler
 
-    financial_scheduler.start(store.data_dir, capset)
+    financial_scheduler.start(store.data_dir, capset, auto_schedule=True)
     app.state.financial_scheduler = financial_scheduler
 
     # 自愈看门狗: 探测 polars 闸与写锁, 僵死时退出交由 supervisor 拉起

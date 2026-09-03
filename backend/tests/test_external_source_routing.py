@@ -155,12 +155,13 @@ def _session(stage, endpoint, day):
             _install(client, _package(1, endpoint, day))
             caps = _json(client.get("/api/settings/capability-matrix"))["capabilities"]
             choices = {c["field"]: NAME for c in caps}
+            # 二开: 财务源锁定 — PUT 忽略 financial_data_provider, 按 fork 语义直接写 preferences
+            from app.services import preferences
+
+            preferences.save({"financial_data_provider": NAME})
             assert _json(client.put(route_url, json=choices)) == choices
-            separate = {**choices, "financial_data_provider": "tickflow"}
-            assert (
-                _json(client.put(route_url, json={"financial_data_provider": "tickflow"}))
-                == separate
-            )
+            # 锁定的财务源对 PUT 双向无效, 返回值始终是 preferences 现值
+            assert _json(client.put(route_url, json={"financial_data_provider": "tickflow"})) == choices
             assert _json(client.put(route_url, json={"financial_data_provider": NAME})) == choices
             _verify(client, 1, day)
             _install(client, _package(2, endpoint, day))
