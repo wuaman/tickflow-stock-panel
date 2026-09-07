@@ -2438,6 +2438,8 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
     df = df.join(inst_subset, on="symbol", how="left", suffix="_inst")
 
     # 换手率: API 有则直接用, 缺失值或无列时从 float_shares 补算; 都不可用时补空列防缺列 (#622)
+    # [二开] 按值判断而非列存在性: fuyao 等源 ext.turnover_rate 恒为 None,
+    # _build_quote_extra 带出的全 null 列若被直接采用, 股本回退计算永不触发。
     if "float_shares" in df.columns and "volume" in df.columns:
         computed = (
             pl.when(pl.col("float_shares") > 0)
