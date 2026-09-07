@@ -619,6 +619,26 @@ INDICATOR_COLUMNS: frozenset[str] = frozenset(
     col for col in _ALL_INDICATOR_COLS if not col.startswith("_")
 )
 
+# ── 权威涨跌停价防御性校验 ─────────────────────────────────────────
+# instruments 维表盘前同步(09:10)可能拉到上一交易日的涨跌停价 (provider 未滚动到
+# 新交易日), 而 as_of 已盖当日 → 盘中/盘后计算误信权威价, 涨停漏判+假涨停混入。
+# 规则: 权威价与理论价 (昨收×涨跌幅) 偏差超容差 → 视为维表滞后, 回退理论价。
+# 容差 = max(2分, 0.5%): 覆盖低价股的分档取整误差, 远小于滞后一天的偏差 (~10%)。
+_AUTH_LIMIT_TOL_ABS = 0.02
+_AUTH_LIMIT_TOL_REL = 0.005
+
+
+def _auth_limit_consistent(auth: pl.Expr, theoretical: pl.Expr) -> pl.Expr:
+    """权威涨跌停价与理论价是否一致。
+
+    理论价为 null (无前收盘, 如新股) 时返回 True —— 此时权威价是唯一可用值,
+    不干预 (信号计算自身的 prev_close 有效性门槛会兜住这种行)。
+    """
+    tol = pl.max_horizontal(
+        pl.lit(_AUTH_LIMIT_TOL_ABS), theoretical * pl.lit(_AUTH_LIMIT_TOL_REL)
+    )
+    return ((auth - theoretical).abs() <= tol).fill_null(True)
+
 
 def get_signal_dependencies() -> dict[str, frozenset[str]]:
     """返回 JSON 自定义信号(含迁移自内置的 signal_* 定义)的唯一依赖映射。"""
@@ -872,6 +892,7 @@ def compute_limit_signals(
             & pl.col("limit_up").is_not_null()
             & (pl.col("limit_up") > 0)
             & (pl.col("limit_up") < _SENTINEL)
+            & _auth_limit_consistent(pl.col("limit_up"), pl.col("_theoretical_limit_up"))
         ).then(pl.col("limit_up")).otherwise(pl.col("_theoretical_limit_up"))
     else:
         effective_limit_up = pl.col("_theoretical_limit_up")
@@ -881,6 +902,7 @@ def compute_limit_signals(
             & pl.col("limit_down").is_not_null()
             & (pl.col("limit_down") > 0)
             & (pl.col("limit_down") < _SENTINEL)
+            & _auth_limit_consistent(pl.col("limit_down"), pl.col("_theoretical_limit_down"))
         ).then(pl.col("limit_down")).otherwise(pl.col("_theoretical_limit_down"))
     else:
         effective_limit_down = pl.col("_theoretical_limit_down")
@@ -926,6 +948,42 @@ def compute_limit_signals(
               .otherwise(effective_limit_down + 0.005)
               .alias("limit_down_price"),
         )
+
+    # [二开] 权威价偏差超容差回退理论价的行数统计 (维表滞后观测)
+    _stale_flags: list[pl.Expr] = []
+    if "limit_up" in df.columns:
+        _stale_flags.append(
+            (
+                authoritative_date
+                & pl.col("limit_up").is_not_null()
+                & (pl.col("limit_up") < _SENTINEL)
+                & ~_auth_limit_consistent(pl.col("limit_up"), pl.col("_theoretical_limit_up"))
+            ).fill_null(False).alias("_auth_stale_up")
+        )
+    if "limit_down" in df.columns:
+        _stale_flags.append(
+            (
+                authoritative_date
+                & pl.col("limit_down").is_not_null()
+                & (pl.col("limit_down") < _SENTINEL)
+                & ~_auth_limit_consistent(pl.col("limit_down"), pl.col("_theoretical_limit_down"))
+            ).fill_null(False).alias("_auth_stale_down")
+        )
+    if _stale_flags:
+        df = df.with_columns(_stale_flags)
+        n_stale = int(
+            df.filter(
+                pl.any_horizontal(
+                    *[c for c in ("_auth_stale_up", "_auth_stale_down") if c in df.columns]
+                )
+            ).height
+        )
+        if n_stale:
+            logger.warning(
+                "权威涨跌停价与理论价偏差超容差, %d 行回退理论价 (instruments 维表疑似滞后, 检查盘前同步时机)",
+                n_stale,
+            )
+        df = df.drop([c for c in ("_auth_stale_up", "_auth_stale_down") if c in df.columns])
 
     # ── 连板数 (内部用判定价直接判定涨停/跌停, 不依赖信号列) ──
     if "consecutive_limit_ups" in want:
@@ -2395,6 +2453,9 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
 
     # 涨跌停 (用 raw_close / raw_high 和前一日原始收盘价)
     # 历史复权因子无法证明当日的除权参考价。缺少行情参考价时，仅采用当日权威限价。
+    # [二开] 有参考价时下方用 _auth_limit_consistent 校验维表权威价与理论价
+    # (昨收×涨跌幅) 的偏差, 超容差视为维表滞后 (盘前同步拉到昨日涨跌停价) 并回退
+    # 理论价; 参考价为 null 时理论价同为 null, 校验直接放行 —— 权威价是唯一可用值。
     reference = pl.col("_prev_close_raw") if "_prev_close_raw" in df.columns else pl.lit(None, dtype=pl.Float64)
     prev_raw = pl.when(reference.is_finite() & (reference > 0)).then(reference)
     is_risk_warning = pl.col("_is_st") if "_is_st" in df.columns else pl.lit(False)
@@ -2432,8 +2493,13 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
             & pl.col("limit_up").is_not_null()
             & (pl.col("limit_up") >= _SENTINEL)
         )
+        # [二开] 权威价与理论价偏差超容差 → 维表滞后 (盘前同步拉到昨日涨跌停价), 回退理论价。
+        # 无行情参考价时理论价为 null, _auth_limit_consistent 直接放行 → 保留权威价。
+        trust_auth_up = has_authoritative_up & _auth_limit_consistent(
+            pl.col("limit_up"), limit_up_price
+        )
         effective_limit_up = pl.when(
-            has_authoritative_up
+            trust_auth_up
         ).then(pl.col("limit_up")).otherwise(limit_up_price)
     else:
         effective_limit_up = limit_up_price
@@ -2444,8 +2510,12 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
             & (pl.col("limit_down") > 0)
             & (pl.col("limit_down") < _SENTINEL)
         )
+        # [二开] 同 limit_up: 权威价与理论价偏差超容差时回退理论价。
+        trust_auth_down = has_authoritative_down & _auth_limit_consistent(
+            pl.col("limit_down"), limit_down_price
+        )
         effective_limit_down = pl.when(
-            has_authoritative_down
+            trust_auth_down
         ).then(pl.col("limit_down")).otherwise(limit_down_price)
     else:
         effective_limit_down = limit_down_price
@@ -2459,6 +2529,39 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
             & (trade_date.cast(pl.Date, strict=False) <= pl.col("_no_limit_until"))
         )
         no_price_limit = no_price_limit | window_no_limit.fill_null(False)
+
+    # [二开] 权威价偏差超容差回退理论价的行数统计 (维表滞后观测)
+    # 理论价为 null (无行情参考价) 时校验放行, 不计入滞后行数 —— 避免假告警。
+    _stale_flags: list[pl.Expr] = []
+    if "limit_up" in df.columns:
+        _stale_flags.append(
+            (
+                has_authoritative_up
+                & ~_auth_limit_consistent(pl.col("limit_up"), limit_up_price)
+            ).fill_null(False).alias("_auth_stale_up")
+        )
+    if "limit_down" in df.columns:
+        _stale_flags.append(
+            (
+                has_authoritative_down
+                & ~_auth_limit_consistent(pl.col("limit_down"), limit_down_price)
+            ).fill_null(False).alias("_auth_stale_down")
+        )
+    if _stale_flags:
+        df = df.with_columns(_stale_flags)
+        n_stale = int(
+            df.filter(
+                pl.any_horizontal(
+                    *[c for c in ("_auth_stale_up", "_auth_stale_down") if c in df.columns]
+                )
+            ).height
+        )
+        if n_stale:
+            logger.warning(
+                "权威涨跌停价与理论价偏差超容差, %d 行回退理论价 (instruments 维表疑似滞后, 检查盘前同步时机)",
+                n_stale,
+            )
+        df = df.drop([c for c in ("_auth_stale_up", "_auth_stale_down") if c in df.columns])
 
     valid_prev_raw = prev_raw.is_not_null() & (prev_raw > 0)
     up_ok = valid_prev_raw | has_authoritative_up
