@@ -6,6 +6,14 @@
 
 set -euo pipefail
 
+# ---- 编码兜底 ------------------------------------------------------------
+# cron 和 `env -i` 启动时不带 LANG → Python 3.6 的 filesystem encoding 退化成 ascii,
+# os.environ 里的中文被解成 \udcXX 代理字符, json 发出去后飞书卡片显示一片 "�"
+# (每个汉字 3 个, 因为一个 UTF-8 汉字 = 3 个字节)。这里统一兜底成 UTF-8;
+# notify.sh 里还有一层按字节显式解码, 双保险。
+export LANG="${LANG:-C.UTF-8}"
+export LC_ALL="${LC_ALL:-$LANG}"
+
 # `${BASH_SOURCE[0]:-$0}` 兜底: 本文件正常由 bash 执行, 但被非 bash shell(zsh 等)source
 # 时 BASH_SOURCE 不存在, 少了兜底 REPO_ROOT 会解析成空路径
 # SYNC_REPO_ROOT: run.sh 把 park.sh/config.sh 拷到 .sync-loop/bin/ 执行时(rebase 中途工作区里没有脚本), 由它指明仓库根

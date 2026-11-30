@@ -59,12 +59,17 @@ TITLE="$TITLE" LEVEL="$LEVEL" BODY="$BODY" WEBHOOK="$WEBHOOK" SECRET="${SECRET:-
   python3 - <<'PY'
 import base64, hashlib, hmac, json, os, sys, time, urllib.request
 
-title, level = os.environ["TITLE"], os.environ["LEVEL"]
-webhook, secret = os.environ["WEBHOOK"], os.environ["SECRET"]
+# 按字节显式解码, 不用 os.environ: LANG 为空时 Python 3.6 按 ascii 解码环境变量,
+# 中文会变成 \udcXX 代理字符 → 飞书端渲染成 "�"。见 config.sh 的编码兜底。
+def _env(name):
+    return os.environb[name].decode("utf-8", "replace")
+
+title, level = _env(b"TITLE"), _env(b"LEVEL")
+webhook, secret = _env(b"WEBHOOK"), _env(b"SECRET")
 template = {"ok": "green", "warn": "orange", "fail": "red"}.get(level, "blue")
 
 LIMIT = 4500                      # 飞书单元素有长度上限, 超了整条会发不出去
-body = os.environ["BODY"]
+body = _env(b"BODY")
 if len(body) > LIMIT:             # 静默截断会让人以为"报告就这些", 所以留个明确标记
     body = body[: LIMIT - 40] + "\n\n…(报告过长, 已截断)"
 
@@ -86,7 +91,7 @@ if secret:
     ).decode()
 
 req = urllib.request.Request(
-    webhook, data=json.dumps(payload).encode("utf-8"),
+    webhook, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
     headers={"Content-Type": "application/json"},
 )
 try:
