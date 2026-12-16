@@ -42,8 +42,13 @@ WORKDIR /build
 RUN if [ "$USE_CN_MIRROR" = "1" ]; then npm config set registry "$NPM_REGISTRY"; fi
 COPY backend/app/plugins/stocksdk/package.json backend/app/plugins/stocksdk/package-lock.json ./
 # INCLUDE_STOCKSDK=1 时安装依赖;=0 时仅建空目录,使最终镜像不含 stock-sdk 依赖
+# --no-bin-links: 上游 099758e2 新增的 scripts/check_distribution.py 会拒绝发布输入里的任何
+#   符号链接(且对镜像输入不走 SKIP_SOURCE_DIRS,node_modules 不在豁免之列)。npm 默认会给带
+#   bin 字段的包建 node_modules/.bin/<name> 软链(stock-sdk 正好有),COPY 进 ./app 后就会卡在
+#   发布检查。插件是用 `node bridge.mjs` 直接起的(bridge.py:_node_bin → shutil.which), 不经过
+#   .bin 里的可执行入口, 所以关掉 bin 链接不影响运行。
 RUN if [ "$INCLUDE_STOCKSDK" = "1" ]; then \
-      (npm ci || npm install); \
+      (npm ci --no-bin-links || npm install --no-bin-links); \
     else \
       mkdir -p /build/node_modules; \
     fi
